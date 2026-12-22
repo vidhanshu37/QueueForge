@@ -23,11 +23,15 @@ public class Frame {
     }
 
     public void writeTo(DataOutputStream out) throws IOException {
+        writeToNoFlush(out);
+        out.flush();
+    }
+
+    public void writeToNoFlush(DataOutputStream out) throws IOException {
         int length = 1 + payload.length;
         out.writeInt(length);
         out.writeByte(type.code());
         out.write(payload);
-        out.flush();
     }
 
     public static Frame readFrom(DataInputStream in) throws IOException {

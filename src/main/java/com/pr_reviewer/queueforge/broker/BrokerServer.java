@@ -84,12 +84,14 @@ public class BrokerServer {
         int partition;
         long offset;
         byte[] value;
+        int epoch;
 
-        ReplicationTask(String topic, int partition, long offset, byte[] value) {
+        ReplicationTask(String topic, int partition, long offset, byte[] value, int epoch) {
             this.topic = topic;
             this.partition = partition;
             this.offset = offset;
             this.value = value;
+            this.epoch = epoch;
         }
     }
 
@@ -108,6 +110,16 @@ public class BrokerServer {
     private final Map<String, Object> ackMonitors = new ConcurrentHashMap<>();
     private final AtomicInteger ackWaiters = new AtomicInteger();
     private final Set<String> probesQueued = ConcurrentHashMap.newKeySet();
+
+    private final Map<String, String> reconciledToken = new ConcurrentHashMap<>();
+    private final Map<String, Object> partitionLocks = new ConcurrentHashMap<>();
+    private final Set<String> reconcileQueued = ConcurrentHashMap.newKeySet();
+    private volatile String lastTriggeredToken = null;
+    private final ScheduledExecutorService reconciler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "reconciler");
+        t.setDaemon(true);
+        return t;
+    });
 
     private RaftState raftState;
     private ElectionTimer electionTimer;
@@ -220,16 +232,33 @@ public class BrokerServer {
         }
     }
 
-    private boolean isCandidateUpToDate(String candidateId, Map<String, Long> candidateEnds) {
+    private boolean isCandidateUpToDate(String candidateId, Map<String, Long> candidateEnds, Map<String, Integer> candidateEpochs) {
+        Map<String, Integer> myEpochs = localLastEpochs();
         for (Map.Entry<String, Long> mine : localLogEnds().entrySet()) {
-            long theirs = candidateEnds.getOrDefault(mine.getKey(), 0L);
-            if (theirs < mine.getValue()) {
+            long myEnd = mine.getValue();
+            if (myEnd == 0) continue;
+            int myEpoch = myEpochs.getOrDefault(mine.getKey(), -1);
+            long theirEnd = candidateEnds.getOrDefault(mine.getKey(), 0L);
+            int theirEpoch = candidateEpochs.getOrDefault(mine.getKey(), -1);
+            if (!LogReconciler.candidateUpToDate(theirEpoch, theirEnd, myEpoch, myEnd)) {
                 System.out.println("[VOTE] rejecting " + candidateId + ": behind on " + mine.getKey()
-                        + " (candidate " + theirs + " < mine " + mine.getValue() + ")");
+                        + " (candidate epoch " + theirEpoch + " end " + theirEnd
+                        + " < mine epoch " + myEpoch + " end " + myEnd + ")");
                 return false;
             }
         }
         return true;
+    }
+
+    private Map<String, Integer> localLastEpochs() {
+        Map<String, Integer> epochs = new HashMap<>();
+        for (Map.Entry<String, List<Partition>> e : topicPartitions.entrySet()) {
+            List<Partition> ps = e.getValue();
+            for (int i = 0; i < ps.size(); i++) {
+                epochs.put(e.getKey() + "-" + i, ps.get(i).latestEpoch());
+            }
+        }
+        return epochs;
     }
 
     private Map<String, Long> localLogEnds() {
@@ -256,6 +285,7 @@ public class BrokerServer {
 
         while (true) {
             Socket clientSocket = serverSocket.accept();
+            clientSocket.setTcpNoDelay(true);
             System.out.println("Accepted connection from " + clientSocket.getRemoteSocketAddress());
             Thread handlerThread = new Thread(() -> handleClient(clientSocket));
             handlerThread.start();
@@ -300,7 +330,8 @@ public class BrokerServer {
                     ProduceRequest req = ProduceRequest.decode(frame.payload());
                     ProduceResponse resp = handleProduce(req);
                     Frame response = new Frame(MessageType.PRODUCE_RESPONSE, resp.encode());
-                    response.writeTo(out);
+                    response.writeToNoFlush(out);
+                    if (in.available() == 0) out.flush();
                 } else if (frame.type() == MessageType.JOIN_GROUP) {
                     JoinGroupRequest req = JoinGroupRequest.decode(frame.payload());
                     JoinGroupResponse resp = handleJoinGroup(req);
@@ -319,6 +350,7 @@ public class BrokerServer {
                         raftState.becomeFollower(req.term);
                         raftState.setCurrentLeaderId(req.leaderId);
                         electionTimer.reset();
+                        onLeaderSeen(req.term, req.leaderId);
                     }
                     Frame response = new Frame(MessageType.HEARTBEAT_RESPONSE, new byte[]{1});
                     response.writeTo(out);
@@ -326,27 +358,40 @@ public class BrokerServer {
                     ReplicateRequest repReq = ReplicateRequest.decode(frame.payload());
                     Partition p = getOrCreatePartitions(repReq.topic).get(repReq.partition);
 
+                    String repKey = repReq.topic + "-" + repReq.partition;
                     boolean ok;
-                    if (repReq.offset < p.size()) {
-                        ok = true;
-                    } else {
-                        try {
-                            p.appendAt(repReq.offset, repReq.value);
-                            ok = true;
-                        } catch (IllegalStateException ex) {
+                    synchronized (lockFor(repKey)) {
+                        if (!isReconciled(repKey)) {
                             ok = false;
-                            System.out.println("[FOLLOWER] gap on " + repReq.topic + "-" + repReq.partition
-                                    + ": have " + p.size() + ", got " + repReq.offset);
+                            String tok = currentLeaderToken();
+                            if (tok != null && requestReconcile(repReq.topic, repReq.partition, tok, 0)) {
+                                System.out.println("[FOLLOWER] " + repKey + " not reconciled with leader yet, refusing REPLICATE");
+                            }
+                        } else if (repReq.offset < p.size()) {
+                            ok = true;
+                        } else if (repReq.offset == p.size() && repReq.epoch < p.latestEpoch()) {
+                            ok = false;
+                            System.out.println("[FOLLOWER] EPOCH CONFLICT on " + repReq.topic + "-" + repReq.partition
+                                    + " at offset " + repReq.offset + ": record epoch " + repReq.epoch
+                                    + " < my latest epoch " + p.latestEpoch() + " - divergent log, refusing (needs reconcile)");
+                        } else {
+                            try {
+                                p.appendAt(repReq.offset, repReq.value, repReq.epoch);
+                                ok = true;
+                            } catch (IllegalStateException ex) {
+                                ok = false;
+                                System.out.println("[FOLLOWER] gap on " + repReq.topic + "-" + repReq.partition
+                                        + ": have " + p.size() + ", got " + repReq.offset);
+                            }
                         }
                     }
 
                     byte[] ackPayload = ByteBuffer.allocate(9).put((byte) (ok ? 1 : 0)).putLong(p.size()).array();
 
                     new Frame(MessageType.REPLICATE_RESPONSE, ackPayload).writeTo(out);
-
                 } else if (frame.type() == MessageType.REQUEST_VOTE) {
                     RequestVoteRequest req = RequestVoteRequest.decode(frame.payload());
-                    boolean upToDate = isCandidateUpToDate(req.candidateId, req.logEnds);
+                    boolean upToDate = isCandidateUpToDate(req.candidateId, req.logEnds, req.lastEpochs);
                     boolean granted = raftState.handleVoteRequest(req.term, req.candidateId, upToDate);
                     RequestVoteResponse resp = new RequestVoteResponse(granted, raftState.getCurrentTerm());
                     Frame response = new Frame(MessageType.REQUEST_VOTE_RESPONSE, resp.encode());
@@ -357,13 +402,17 @@ public class BrokerServer {
                     ListOffsetsResponse resp = handleListOffsets(req);
                     new Frame(MessageType.LIST_OFFSETS_RESPONSE, resp.encode()).writeTo(out);
                 } else if (frame.type() == MessageType.OFFSET_COMMIT) {
-                    OffsetCommitRequest req = OffsetCommitRequest.decode(frame.payload());
+                    OffsetCommitRequest req = OffsetCommitRequest.decodeWire(frame.payload());
                     OffsetCommitResponse resp = handleOffsetCommit(req);
                     new Frame(MessageType.OFFSET_COMMIT_RESPONSE, resp.encode()).writeTo(out);
                 } else if (frame.type() == MessageType.OFFSET_FETCH) {
                     OffsetFetchRequest req = OffsetFetchRequest.decode(frame.payload());
                     OffsetFetchResponse resp = handleOffsetFetch(req);
                     new Frame(MessageType.OFFSET_FETCH_RESPONSE, resp.encode()).writeTo(out);
+                } else if (frame.type() == MessageType.OFFSET_FOR_EPOCH) {
+                    OffsetForEpochRequest req = OffsetForEpochRequest.decode(frame.payload());
+                    OffsetForEpochResponse resp = handleOffsetForEpoch(req);
+                    new Frame(MessageType.OFFSET_FOR_EPOCH_RESPONSE, resp.encode()).writeTo(out);
                 } else if (frame.type() == MessageType.GROUP_HEARTBEAT) {
                     GroupHeartbeatRequest req = GroupHeartbeatRequest.decode(frame.payload());
                     GroupHeartbeatResponse resp = handleGroupHeartbeat(req);
@@ -383,7 +432,6 @@ public class BrokerServer {
             }
         }
     }
-
 
 
     private ListOffsetsResponse handleListOffsets(ListOffsetsRequest req) {
@@ -425,7 +473,8 @@ public class BrokerServer {
     }
 
     private ProduceResponse handleProduce(ProduceRequest req) throws IOException {
-        if (raftState.getRole() != RaftState.NodeRole.LEADER) {
+        int term = raftState.leaderTerm();   // role + term ek saath (atomic); -1 = leader nahi
+        if (term < 0) {
             String hint = raftState.getCurrentLeaderId();
             System.out.println("NOT_LEADER - redirecting producer to: " + hint);
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
@@ -433,10 +482,10 @@ public class BrokerServer {
 
         int targetPartition = selectPartition(req.topic, req.partition, req.key);
         boolean ackAll = req.ack != 0 && req.ack != 1;
-        return appendReplicated(req.topic, targetPartition, req.value, ackAll);
+        return appendReplicated(req.topic, targetPartition, req.value, ackAll, term);
     }
 
-    private ProduceResponse appendReplicated(String topic, int targetPartition, byte[] value, boolean ackAll) throws IOException {
+    private ProduceResponse appendReplicated(String topic, int targetPartition, byte[] value, boolean ackAll, int term) throws IOException {
         List<Partition> partitions = getOrCreatePartitions(topic);
         String key = topic + "-" + targetPartition;
 
@@ -444,8 +493,16 @@ public class BrokerServer {
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_ENOUGH_REPLICAS, null);
         }
 
-        long offset = partitions.get(targetPartition).append(value);
-        replicateAsync(topic, targetPartition, offset, value);
+        long offset;
+        try {
+            offset = partitions.get(targetPartition).append(value, term);
+        } catch (IllegalStateException e) {
+            // epoch peeche gaya = beech mein leadership badal gayi
+            String hint = raftState.getCurrentLeaderId();
+            System.out.println("[PRODUCE] leadership changed during append (" + e.getMessage() + ") -> NOT_LEADER, hint=" + hint);
+            return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
+        }
+        replicateAsync(topic, targetPartition, offset, value, term);
 
         if (ackAll) {
             try {
@@ -461,8 +518,23 @@ public class BrokerServer {
         return new ProduceResponse(true, offset, null);
     }
 
+    private synchronized boolean isCurrentOwner(OffsetCommitRequest req) {
+        GroupState g = consumerGroups.get(req.groupId);
+        if (g == null)
+            return false;
+
+        expireDeadMembers(req.groupId, g);
+
+        if (!g.members.containsKey(req.consumerId))
+            return false;
+        List<String> members = new ArrayList<>(g.members.keySet());
+        int partitionCount = getOrCreatePartitions(req.topic).size();
+        return assignedPartitions(members, req.consumerId, partitionCount).contains(req.partition);
+    }
+
     private OffsetCommitResponse handleOffsetCommit(OffsetCommitRequest req) throws IOException {
-        if (raftState.getRole() != RaftState.NodeRole.LEADER) {
+        int term = raftState.leaderTerm();   // role + term ek saath
+        if (term < 0) {
             return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_LEADER, raftState.getCurrentLeaderId());
         }
 
@@ -470,9 +542,19 @@ public class BrokerServer {
             return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_READY, null);
         }
 
+        if (!req.consumerId.isEmpty() && !isCurrentOwner(req)) {
+            System.out.println("[OFFSETS] rejected stale commit " + req.mapKey() + "=" + req.offset
+                    + " from " + req.consumerId + " (not owner)");
+            return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_OWNER, null);
+        }
+
         int target = Partitioner.partitionFor(req.groupId.getBytes("UTF-8"), numPartitionPerTopic);
 
-        ProduceResponse r = appendReplicated(OFFSETS_TOPIC, target, req.encode(), true);
+        ProduceResponse r = appendReplicated(OFFSETS_TOPIC, target, req.encode(), true, term);
+        if (!r.success && r.errorCode == ProduceResponse.ERR_NOT_LEADER) {
+            return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_LEADER, raftState.getCurrentLeaderId());
+        }
+
         if (!r.success) {
             System.out.println("[OFFSETS] commit failed for " + req.mapKey() + " (errorCode=" + r.errorCode + ")");
             return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_ENOUGH_REPLICAS, null);
@@ -520,9 +602,9 @@ public class BrokerServer {
                 + " committed offsets from " + records + " log records");
     }
 
-    private void replicateAsync(String topic, int partition, long offset, byte[] value) {
+    private void replicateAsync(String topic, int partition, long offset, byte[] value, int epoch) {
         for (String peer : allPeers) {
-            queueFor(peer).offer(new ReplicationTask(topic, partition, offset, value));
+            queueFor(peer).offer(new ReplicationTask(topic, partition, offset, value, epoch));
         }
     }
 
@@ -589,7 +671,7 @@ public class BrokerServer {
                 String key = e.getKey() + "-" + p;
                 if (isrFor(key).contains(peer)) continue;
                 if (!probesQueued.add(peer + "|" + key)) continue;
-                queueFor(peer).offer(new ReplicationTask(e.getKey(), p, -1, null));
+                queueFor(peer).offer(new ReplicationTask(e.getKey(), p, -1, null, -1));
             }
         }
     }
@@ -666,17 +748,22 @@ public class BrokerServer {
         int totalMembers = memberList.size();
 
         List<Partition> partitions = getOrCreatePartitions(req.topic);
-        List<Integer> assigned = new ArrayList<>();
-        for (int p = 0; p < partitions.size(); p++) {
-            if (p % totalMembers == myIndex) {
-                assigned.add(p);
-            }
-        }
+        List<Integer> assigned = assignedPartitions(memberList, req.consumerId, partitions.size());
 
         System.out.println("Group '" + req.groupId + "' gen " + g.generation + " has " + totalMembers + " members. " +
                 req.consumerId + " assigned partitions: " + assigned);
 
         return new JoinGroupResponse(true, assigned, null, g.generation);
+    }
+
+    private static List<Integer> assignedPartitions(List<String> sortedMembers, String consumerId, int partitionCount) {
+        List<Integer> assigned = new ArrayList<>();
+        int idx = sortedMembers.indexOf(consumerId);
+        if (idx < 0) return assigned;
+        for (int p = 0; p < partitionCount; p++) {
+            if (p % sortedMembers.size() == idx) assigned.add(p);
+        }
+        return assigned;
     }
 
     private synchronized GroupHeartbeatResponse handleGroupHeartbeat(GroupHeartbeatRequest req) {
@@ -697,6 +784,121 @@ public class BrokerServer {
         return new GroupHeartbeatResponse(GroupHeartbeatResponse.ERR_NONE, g.generation, null);
     }
 
+    private Object lockFor(String key) {
+        return partitionLocks.computeIfAbsent(key, k -> new Object());
+    }
+
+    private String currentLeaderToken() {
+        String leader = raftState.getCurrentLeaderId();
+        return leader == null ? null : raftState.getCurrentTerm() + "|" + leader;
+    }
+
+    private boolean isReconciled(String key) {
+        String tok = currentLeaderToken();
+        return tok != null && tok.equals(reconciledToken.get(key));
+    }
+
+    private void onLeaderSeen(int term, String leaderId) {
+        if (leaderId.equals(raftState.getSelfId())) return;
+        String token = term + "|" + leaderId;
+        if (token.equals(lastTriggeredToken)) return;
+        lastTriggeredToken = token;
+        for (Map.Entry<String, List<Partition>> e : topicPartitions.entrySet()) {
+            for (int i = 0; i < e.getValue().size(); i++) requestReconcile(e.getKey(), i, token, 0);
+        }
+    }
+
+    private boolean requestReconcile(String topic, int partition, String token, long delayMs) {
+        String qk = topic + "-" + partition + "|" + token;
+        if (!reconcileQueued.add(qk)) return false;
+        reconciler.schedule(() -> {
+            reconcileQueued.remove(qk);
+            try {
+                reconcilePartition(topic, partition, token);
+            } catch (Throwable t) {
+                System.out.println("[RECONCILE] " + topic + "-" + partition + " unexpected error: " + t);
+                requestReconcile(topic, partition, token, 1000);
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+        return true;
+    }
+
+    private void reconcilePartition(String topic, int idx, String token) throws IOException {
+        String key = topic + "-" + idx;
+        if (raftState.getRole() == RaftState.NodeRole.LEADER) return;
+        if (!token.equals(currentLeaderToken())) return;
+        if (token.equals(reconciledToken.get(key))) return;
+        String leader = token.substring(token.indexOf('|') + 1);
+        Partition p = getOrCreatePartitions(topic).get(idx);
+
+        for (int iter = 0; iter < 50; iter++) {
+            int myLatest = p.latestEpoch();
+            long myEnd = p.size();
+            if (myEnd == 0) { reconciledToken.put(key, token); return; }
+
+            OffsetForEpochResponse r;
+            try {
+                Frame f = roundTrip(controlConns, leader, new Frame(MessageType.OFFSET_FOR_EPOCH,
+                        new OffsetForEpochRequest(topic, idx, myLatest).encode()));
+                r = OffsetForEpochResponse.decode(f.payload());
+            } catch (IOException e) {
+                System.out.println("[RECONCILE] " + key + " leader " + leader + " se pooch nahi paya (" + e.getMessage() + "), retry");
+                requestReconcile(topic, idx, token, 1000);
+                return;
+            }
+            if (r.errorCode != OffsetForEpochResponse.ERR_NONE || r.epoch == EpochCheckpoint.UNDEFINED_EPOCH) {
+                System.out.println("[RECONCILE] " + key + " leader answer unusable (err=" + r.errorCode + ", epoch=" + r.epoch
+                        + ") - truncate nahi kiya, retry");
+                requestReconcile(topic, idx, token, 1000);
+                return;
+            }
+            EpochCheckpoint.EpochEnd mine = p.endOffsetForEpoch(r.epoch);
+            if (mine.isUndefined()) {
+                System.out.println("[RECONCILE] " + key + " mere epoch table mein epoch " + r.epoch
+                        + " ya usse chhota kuch nahi - full re-sync chahiye (abhi supported nahi), retry");
+                requestReconcile(topic, idx, token, 5000);
+                return;
+            }
+            long target = LogReconciler.truncationTarget(new EpochCheckpoint.EpochEnd(r.epoch, r.endOffset), mine, myEnd);
+            if (target >= myEnd) {
+                reconciledToken.put(key, token);
+                System.out.println("[RECONCILE] " + key + " ok with " + leader + " (my epoch " + myLatest + ", end " + myEnd + ")");
+                return;
+            }
+
+            synchronized (lockFor(key)) {
+                if (!token.equals(currentLeaderToken()) || raftState.getRole() == RaftState.NodeRole.LEADER) return;
+                if (p.size() != myEnd || p.latestEpoch() != myLatest) continue;
+                if (target < p.earliestOffset()) {
+                    System.out.println("[RECONCILE] " + key + " target " + target + " < earliest " + p.earliestOffset()
+                            + " - full re-sync chahiye (abhi supported nahi), retry");
+                    requestReconcile(topic, idx, token, 5000);
+                    return;
+                }
+                File orphan = LogReconciler.saveOrphans("data/data-" + port + "/" + key, p, target, myEnd);
+                System.out.println("[RECONCILE] " + key + " DIVERGENT: leader " + leader + " says epoch " + r.epoch + " ends at "
+                        + r.endOffset + "; my epoch " + myLatest + " end " + myEnd + " -> truncating to " + target
+                        + ", " + (myEnd - target) + " record(s) saved in " + orphan.getName());
+                p.truncateTo(target);
+            }
+        }
+        System.out.println("[RECONCILE] " + key + " loop limit hit, retry");
+        requestReconcile(topic, idx, token, 1000);
+    }
+
+    private OffsetForEpochResponse handleOffsetForEpoch(OffsetForEpochRequest req) {
+        if (raftState.leaderTerm() < 0) {
+            return new OffsetForEpochResponse(OffsetForEpochResponse.ERR_NOT_LEADER, -1, -1);
+        }
+        List<Partition> ps = getOrCreatePartitions(req.topic);
+        if (req.partition < 0 || req.partition >= ps.size()) {
+            return new OffsetForEpochResponse(OffsetForEpochResponse.ERR_UNKNOWN_PARTITION, -1, -1);
+        }
+        EpochCheckpoint.EpochEnd e = ps.get(req.partition).endOffsetForEpoch(req.epoch);
+        return new OffsetForEpochResponse(OffsetForEpochResponse.ERR_NONE, e.epoch, e.endOffset);
+    }
+
+
     private void onElectionTimeout() {
 
         if (raftState.getRole() == RaftState.NodeRole.LEADER) {
@@ -711,10 +913,11 @@ public class BrokerServer {
         int majorityNeeded = (allPeers.size() + 1) / 2 + 1;
 
         Map<String, Long> myLogEnds = localLogEnds();
+        Map<String, Integer> myLastEpochs = localLastEpochs();
 
         for (String peer : allPeers) {
             try {
-                RequestVoteRequest req = new RequestVoteRequest(newTerm, raftState.getSelfId(), myLogEnds);
+                RequestVoteRequest req = new RequestVoteRequest(newTerm, raftState.getSelfId(), myLogEnds, myLastEpochs);
                 Frame responseFrame = roundTrip(controlConns, peer,
                         new Frame(MessageType.REQUEST_VOTE, req.encode()));
                 RequestVoteResponse resp = RequestVoteResponse.decode(responseFrame.payload());
@@ -756,8 +959,8 @@ public class BrokerServer {
         }
     }
 
-    private ReplicateAck sendReplicate(String address, String topic, int partition, long offset, byte[] value) throws IOException {
-        ReplicateRequest req = new ReplicateRequest(topic, partition, offset, value);
+    private ReplicateAck sendReplicate(String address, String topic, int partition, long offset, byte[] value, int epoch) throws IOException {
+        ReplicateRequest req = new ReplicateRequest(topic, partition, offset, value, epoch);
         Frame resp = roundTrip(dataConns, address, new Frame(MessageType.REPLICATE, req.encode()));
         ByteBuffer buf = ByteBuffer.wrap(resp.payload());
         boolean ok = buf.get() == 1;
@@ -792,9 +995,9 @@ public class BrokerServer {
                     if (last < 0) continue;
                     List<byte[]> rec = leaderLog.readBatch(last, 1);
                     if (rec.isEmpty()) continue;
-                    replicateOne(address, task.topic, task.partition, last, rec.get(0));
+                    replicateOne(address, task.topic, task.partition, last, rec.get(0), leaderLog.epochForOffset(last));
                 } else {
-                    replicateOne(address, task.topic, task.partition, task.offset, task.value);
+                    replicateOne(address, task.topic, task.partition, task.offset, task.value, task.epoch);
                 }
             } catch (InterruptedException e) {
                 break;
@@ -807,8 +1010,8 @@ public class BrokerServer {
         }
     }
 
-    private void replicateOne(String address, String topic, int partition, long offset, byte[] value) throws IOException {
-        ReplicateAck ack = sendReplicate(address, topic, partition, offset, value);
+    private void replicateOne(String address, String topic, int partition, long offset, byte[] value, int epoch) throws IOException {
+        ReplicateAck ack = sendReplicate(address, topic, partition, offset, value, epoch);
         if (ack.ok) {
             markAcked(topic, partition, address, offset);
         } else {
@@ -829,7 +1032,7 @@ public class BrokerServer {
                 return;
             }
             for (byte[] value : batch) {
-                ReplicateAck ack = sendReplicate(address, topic, partition, cursor, value);
+                ReplicateAck ack = sendReplicate(address, topic, partition, cursor, value, leaderLog.epochForOffset(cursor));
                 if (!ack.ok) {
                     if (ack.nextOffset == cursor) return;
                     cursor = ack.nextOffset;

@@ -35,6 +35,7 @@ public class ProducerClient {
     public void connect() throws IOException {
         socket = new Socket();
         socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+        socket.setTcpNoDelay(true);
         in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
         out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
         System.out.println("Connected to broker at " + host + ":" + port);
@@ -47,6 +48,21 @@ public class ProducerClient {
 
         frame.writeTo(out);
 
+        Frame responseFrame = Frame.readFrom(in);
+        return ProduceResponse.decode(responseFrame.payload());
+    }
+
+    public void sendOnly(String topic, int partition, byte[] key, byte[] value, int ack) throws IOException {
+        setReadTimeout(ack == -1 ? ACK_ALL_TIMEOUT_MS : PRODUCE_TIMEOUT_MS);
+        ProduceRequest req = new ProduceRequest(topic, partition, key, value, ack);
+        new Frame(MessageType.PRODUCE, req.encode()).writeToNoFlush(out);
+    }
+
+    public void flush() throws IOException {
+        out.flush();
+    }
+
+    public ProduceResponse readResponse() throws IOException {
         Frame responseFrame = Frame.readFrom(in);
         return ProduceResponse.decode(responseFrame.payload());
     }

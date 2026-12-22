@@ -7,6 +7,7 @@ public class OffsetCommitResponse {
     public static final byte ERR_NOT_LEADER = 1;
     public static final byte ERR_NOT_ENOUGH_REPLICAS = 2;
     public static final byte ERR_NOT_READY = 3;
+    public static final byte ERR_NOT_OWNER = 4;
 
     public final byte errorCode;
     public final String leaderHint;

@@ -7,12 +7,14 @@ public class ReplicateRequest {
     public final int partition;
     public final long offset;
     public final byte[] value;
+    public final int epoch;
 
-    public ReplicateRequest(String topic, int partition, long offset, byte[] value) {
+    public ReplicateRequest(String topic, int partition, long offset, byte[] value, int epoch) {
         this.topic = topic;
         this.partition = partition;
         this.offset = offset;
         this.value = value;
+        this.epoch = epoch;
     }
 
     public byte[] encode() throws IOException {
@@ -24,6 +26,7 @@ public class ReplicateRequest {
         out.write(topicBytes);
         out.writeInt(partition);
         out.writeLong(offset);
+        out.writeInt(epoch);
         out.writeInt(value.length);
         out.write(value);
 
@@ -40,10 +43,11 @@ public class ReplicateRequest {
 
         int partition = in.readInt();
         long offset = in.readLong();
+        int epoch = in.readInt();
         int valueLen = in.readInt();
         byte[] value = new byte[valueLen];
         in.readFully(value);
 
-        return new ReplicateRequest(topic, partition, offset, value);
+        return new ReplicateRequest(topic, partition, offset, value, epoch);
     }
 }
