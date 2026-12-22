@@ -25,10 +25,12 @@ public class Partition {
     private long activeWritePosition;
     private int messagesInActiveSegment;
     private long nextOffset = 0;
+    private final EpochCheckpoint epochs;
 
     public Partition(String partitionDir) throws IOException {
         this.partitionDir = partitionDir;
         Files.createDirectories(Paths.get(partitionDir));
+        this.epochs = new EpochCheckpoint(Paths.get(partitionDir, "epoch-checkpoint"));
 
         if (loadMetadata()) {
             activeSegmentStartOffset = segmentMessageCounts.lastKey();
@@ -43,6 +45,7 @@ public class Partition {
             startNewSegment(0);
             saveMetadata();
         }
+        epochs.sanitizeAfterRecovery(nextOffset);
     }
 
     private void recoverActiveSegment() throws IOException {
@@ -329,6 +332,96 @@ public class Partition {
 
         segmentMessageCounts.put(activeSegmentStartOffset, messagesInActiveSegment);
 //        saveMetadata();
+    }
+
+    public synchronized long truncateTo(long newEnd) throws IOException {
+        if (newEnd >= nextOffset) return 0;
+        if (newEnd < segmentMessageCounts.firstKey()) {
+            throw new IllegalStateException("truncateTo(" + newEnd + ") is before earliest offset "
+                    + segmentMessageCounts.firstKey() + " - needs full re-sync");
+        }
+        long removed = nextOffset - newEnd;
+        long keepStart = segmentMessageCounts.floorKey(newEnd);
+        long position = positionOf(keepStart, newEnd);
+
+        List<Long> later = new ArrayList<>(segmentMessageCounts.tailMap(keepStart, false).descendingKeySet());
+        for (long s : later) {
+            FileChannel lc = logChannels.remove(s);
+            if (lc != null) lc.close();
+            FileChannel ic = indexChannels.remove(s);
+            if (ic != null) ic.close();
+            Files.deleteIfExists(Paths.get(logPath(s)));
+            Files.deleteIfExists(Paths.get(indexPath(s)));
+            segmentMessageCounts.remove(s);
+        }
+
+        segmentMessageCounts.put(keepStart, (int) (newEnd - keepStart));
+        saveMetadata();                                         // (2)
+
+        FileChannel log = openLogChannel(keepStart);            // (3)
+        log.truncate(position);
+        log.force(true);
+        FileChannel idx = openIndexChannel(keepStart);
+        trimIndex(idx, newEnd);
+        idx.force(true);
+
+        activeSegmentStartOffset = keepStart;
+        activeLogChannel = log;
+        activeIndexChannel = idx;
+        activeWritePosition = position;
+        messagesInActiveSegment = (int) (newEnd - keepStart);
+        nextOffset = newEnd;
+        epochs.truncateFrom(newEnd);
+        System.out.println("[PARTITION] truncated " + partitionDir + " to " + newEnd + " (removed " + removed + " records)");
+        return removed;
+    }
+
+    // segStart wale segment ke andar offset 'target' wale record ki byte position (sparse index + scan)
+    private long positionOf(long segStart, long target) throws IOException {
+        FileChannel log = openLogChannel(segStart);
+        FileChannel idx = openIndexChannel(segStart);
+        long[] floor = binarySearchFloor(idx, target);
+        long scanOffset = (floor == null) ? segStart : floor[0];
+        long pos = (floor == null) ? 0 : floor[1];
+        ByteBuffer lenBuf = ByteBuffer.allocate(4);
+        while (scanOffset < target) {
+            lenBuf.clear();
+            log.read(lenBuf, pos);
+            lenBuf.flip();
+            pos += 4 + lenBuf.getInt();
+            scanOffset++;
+        }
+        return pos;
+    }
+
+    // leader: for new append
+    public synchronized long append(byte[] value, int epoch) throws IOException {
+        epochs.assign(epoch, nextOffset);
+        return append(value);
+    }
+
+    // follower: epoch sent by leader and append at that epoch's offset
+    public synchronized void appendAt(long offset, byte[] value, int epoch) throws IOException {
+        if (offset != nextOffset) {
+            throw new IllegalStateException(
+                    "Offset mismatch! Expected " + nextOffset + " but got " + offset +
+                            " - follower aur leader ka state out of sync ho gaya"
+            );
+        }
+        epochs.assign(epoch, offset);
+        appendAt(offset, value);
+    }
+
+    public synchronized int epochForOffset(long offset) {
+        return epochs.epochForOffset(offset);
+    }
+
+    public synchronized int latestEpoch() {
+        return epochs.latestEpoch();
+    }
+
+    public synchronized EpochCheckpoint.EpochEnd endOffsetForEpoch(int requestedEpoch) {
+        return epochs.endOffsetFor(requestedEpoch, nextOffset);
     }
 
     public synchronized long size() {

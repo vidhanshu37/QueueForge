@@ -46,6 +46,11 @@ public class RaftState {
         return currentTerm.get();
     }
 
+    // if leader then current term, else -1
+    public synchronized int leaderTerm() {
+        return role == NodeRole.LEADER ? currentTerm.get() : -1;
+    }
+
     public String getSelfId() {
         return selfId;
     }

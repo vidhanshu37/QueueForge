@@ -143,22 +143,6 @@ Throughput work (batching, pipelining, replication batching) is deliberately pos
 | Partitioning | One shared key-to-partition function used by broker and tools | Prevents the broker and CLI tools from disagreeing on where a key lives |
 | Consumer offsets (in progress) | Internal replicated topic, leader-only, rebuilt from the log on leader change | Commits survive leader failure and restarts; reuses the existing replication path |
 
-## Known limitations
-
-This project is honest about what it does not do yet:
-
-- **Not full Raft.** Only leader election follows Raft. Data replication is ISR-style, and the ISR itself is not persisted or replicated, so a new leader assumes all peers are in sync.
-- **No divergent-log truncation.** A follower holding records that the leader does not have cannot be repaired automatically.
-- **No pre-vote.** A node that rejoins with a higher term can force a healthy leader to step down.
-- **Retention can outrun a lagging follower.** Old segments are deleted regardless of whether a follower still needs them.
-- **`ack=0` and `ack=1` behave the same.** Both reply once the leader has written the record.
-- **No idempotent producer.** A retry after a timeout can write a duplicate.
-- **No high watermark.** Consumers can read records that are not yet fully replicated.
-- **Consumer group membership lives in the leader's memory** and is not rebuilt after failover. There is no heartbeat-based dead-consumer detection yet.
-- **Fixed topology.** Three partitions per topic, and retention is hardcoded (1,000 messages per segment, 5 segments).
-- **Consistent hashing** is implemented as a class but not yet used for partition-to-leader placement.
-- **Single sender thread per follower**, and the replication queue is unbounded.
-
 ## Roadmap
 
 Planned in this order:

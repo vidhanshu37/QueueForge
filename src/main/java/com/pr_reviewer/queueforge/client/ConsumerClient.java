@@ -82,9 +82,13 @@ public class ConsumerClient {
     }
 
     public OffsetCommitResponse commitOffset(String groupId, String topic, int partition, long offset) throws IOException {
+        return commitOffset(groupId, "", topic, partition, offset);
+    }
+
+    public OffsetCommitResponse commitOffset(String groupId, String consumerId, String topic, int partition, long offset) throws IOException {
         setReadTimeout(FETCH_TIMEOUT_MS * 3);
-        OffsetCommitRequest req = new OffsetCommitRequest(groupId, topic, partition, offset);
-        new Frame(MessageType.OFFSET_COMMIT, req.encode()).writeTo(out);
+        OffsetCommitRequest req = new OffsetCommitRequest(groupId, topic, partition, offset, consumerId);
+        new Frame(MessageType.OFFSET_COMMIT, req.encodeWire()).writeTo(out);
         return OffsetCommitResponse.decode(Frame.readFrom(in).payload());
     }
 
@@ -202,9 +206,14 @@ public class ConsumerClient {
             for (int p : new TreeSet<>(offsets.keySet())) {
                 Long cur = offsets.get(p);
                 if (cur != null && !cur.equals(committed.get(p))) {
-                    if (leader.commit(groupId, topic, p, cur, 2)) {
+                    int res = leader.commit(groupId, consumerId, topic, p, cur, 2);
+                    if (res == LeaderLink.COMMIT_OK) {
                         committed.put(p, cur);
                         System.out.println(consumerId + " committed partition " + p + " = " + cur);
+                    } else if (res == LeaderLink.COMMIT_NOT_OWNER) {
+                        committed.put(p, cur);   // retry nahi
+                        rebalanceNeeded.set(true);
+                        System.out.println("[WARN] " + consumerId + " not owner of partition " + p + ", commit dropped, rejoining");
                     } else {
                         System.out.println("[WARN] " + consumerId + " commit failed for partition " + p + ", will retry");
                     }
@@ -358,11 +367,6 @@ public class ConsumerClient {
     }
 
 
-    /**
-     * Leader se baat karne ka wrapper: commit, bookmark-fetch aur authoritative ListOffsets sirf leader par.
-     * Connection toot jaye, leader badal jaye (NOT_LEADER) ya naya leader load kar raha ho (NOT_READY) to khud retry karta hai.
-     * Sab methods synchronized: main loop aur shutdown hook ek hi connection ek saath use kar sakte hain.
-     */
     private static class LeaderLink {
         private final List<String> bootstrap;
         private ConsumerClient conn;
@@ -446,28 +450,32 @@ public class ConsumerClient {
             return null;
         }
 
-        synchronized boolean commit(String group, String topic, int p, long offset, int maxAttempts) {
+        static final int COMMIT_OK = 0, COMMIT_FAILED = 1, COMMIT_NOT_OWNER = 2;
+
+        synchronized int commit(String group, String consumerId, String topic, int p, long offset, int maxAttempts) {
             String hint = null;
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 try {
                     if (conn == null) conn = open(hint);
-                    OffsetCommitResponse r = conn.commitOffset(group, topic, p, offset);
+                    OffsetCommitResponse r = conn.commitOffset(group, consumerId, topic, p, offset);
                     if (r.success()) {
                         confirmedLeader = conn.address();
-                        return true;
+                        return COMMIT_OK;
+                    }
+                    if (r.errorCode == OffsetCommitResponse.ERR_NOT_OWNER) {
+                        return COMMIT_NOT_OWNER;
                     }
                     if (r.errorCode == OffsetCommitResponse.ERR_NOT_LEADER) {
                         hint = r.leaderHint;
                         drop();
                     }
-
                 } catch (IOException e) {
                     hint = null;
                     drop();
                 }
                 pause(attempt);
             }
-            return false;
+            return COMMIT_FAILED;
         }
 
 
