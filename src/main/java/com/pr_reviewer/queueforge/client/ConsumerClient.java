@@ -173,7 +173,11 @@ public class ConsumerClient {
         Map<Integer, Long> offsets = new ConcurrentHashMap<>();
         Map<Integer, Long> committed = new ConcurrentHashMap<>();
         for (int p : myPartitions) {
-            ListOffsetsResponse lo = dataConn.listOffsets(topic, p);
+            ListOffsetsResponse lo = leader.listOffsets(groupId, topic, p);   // offsets sirf leader batata hai (C1: latest = HW)
+            if (lo == null) {
+                System.out.println("[ERROR] could not read offsets for partition " + p + " from leader. Exiting.");
+                return;
+            }
             long start;
             String source;
             if (explicitFrom) {
@@ -313,7 +317,22 @@ public class ConsumerClient {
                                 ": " + new String(resp.value, "UTF-8"));
                         offsets.put(p, resp.nextOffset);
                         gotAny = true;
-                    } else if (resp.errorCode == FetchResponse.ERR_OFFSET_OUT_OF_RANGE) {
+                    } else if (resp.errorCode == FetchResponse.ERR_NOT_LEADER) {
+                        System.out.println("[FETCH] " + dataConn.address() + " is not leader (hint=" + resp.leaderHint + "), switching");
+                        try { dataConn.close(); } catch (IOException ignored) {}
+                        if (resp.leaderHint != null && !resp.leaderHint.isEmpty()) {
+                            try {
+                                String[] hp = resp.leaderHint.split(":");
+                                dataConn = new ConsumerClient(hp[0], Integer.parseInt(hp[1]));
+                                dataConn.connect();
+                            } catch (IOException e) {
+                                dataConn = connectToAny(bootstrapServers);
+                            }
+                        } else {
+                                Thread.sleep(300);   // election chal raha hoga
+                                dataConn = connectToAny(bootstrapServers);
+                            }
+                        } else if (resp.errorCode == FetchResponse.ERR_OFFSET_OUT_OF_RANGE) {
                         long cur = offsets.get(p);
                         long earliest = resp.earliestOffset;
                         long latest = resp.latestOffset;
@@ -483,12 +502,19 @@ public class ConsumerClient {
             if (confirmedLeader == null || conn == null) {
                 if (fetchCommitted(group, topic, p, 3) == null) return null;
             }
-            try {
-                return conn.listOffsets(topic, p);
-            } catch (IOException e) {
-                drop();
-                return null;
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    if (conn == null && fetchCommitted(group, topic, p, 3) == null) return null;
+                    ListOffsetsResponse r = conn.listOffsets(topic, p);
+                    if (r.errorCode != ListOffsetsResponse.ERR_NOT_LEADER) return r;
+                    drop();
+                    pause(attempt);
+                } catch (IOException e) {
+                    drop();
+                    return null;
+                }
             }
+            return null;
         }
 
         private ConsumerClient open(String hint) throws IOException {
