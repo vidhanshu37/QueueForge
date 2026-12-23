@@ -8,10 +8,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class RaftState {
 
-    public enum NodeRole { FOLLOWER, CANDIDATE, LEADER }
+    public enum NodeRole {FOLLOWER, CANDIDATE, LEADER}
 
     private volatile NodeRole role = NodeRole.FOLLOWER;
     private final AtomicInteger currentTerm = new AtomicInteger(0);
@@ -38,6 +39,19 @@ public class RaftState {
         loadFromDisk();
     }
 
+    private final ReentrantReadWriteLock gate = new ReentrantReadWriteLock();
+
+    public int acquireLeaderTerm() {
+        gate.readLock().lock();
+        int t = leaderTerm();
+        if (t < 0) gate.readLock().unlock();
+        return t;
+    }
+
+    public void releaseLeader() {
+        gate.readLock().unlock();
+    }
+
     public synchronized NodeRole getRole() {
         return role;
     }
@@ -55,7 +69,16 @@ public class RaftState {
         return selfId;
     }
 
-    public synchronized int startElection() {
+    public int startElection() {
+        gate.writeLock().lock();
+        try {
+            return startElectionLocked();
+        } finally {
+            gate.writeLock().unlock();
+        }
+    }
+
+    private synchronized int startElectionLocked() {
         currentLeaderId = null;
         role = NodeRole.CANDIDATE;
         int newTerm = currentTerm.incrementAndGet();
@@ -74,7 +97,16 @@ public class RaftState {
         }
     }
 
-    public synchronized void becomeFollower(int term) {
+    public void becomeFollower(int term) {
+        gate.writeLock().lock();
+        try {
+            becomeFollowerLocked(term);
+        } finally {
+            gate.writeLock().unlock();
+        }
+    }
+
+    private synchronized void becomeFollowerLocked(int term) {
         if (term > currentTerm.get()) {
             currentTerm.set(term);
             votedFor = null;
@@ -83,12 +115,20 @@ public class RaftState {
         role = NodeRole.FOLLOWER;
     }
 
-    public synchronized boolean handleVoteRequest(int candidateTerm, String candidateId) {
+    public boolean handleVoteRequest(int candidateTerm, String candidateId) {
         return handleVoteRequest(candidateTerm, candidateId, true);
     }
 
+    public boolean handleVoteRequest(int candidateTerm, String candidateId, boolean candidateUpToDate) {
+        gate.writeLock().lock();
+        try {
+            return handleVoteRequestLocked(candidateTerm, candidateId, candidateUpToDate);
+        } finally {
+            gate.writeLock().unlock();
+        }
+    }
 
-    public synchronized boolean handleVoteRequest(int candidateTerm, String candidateId, boolean candidateUpToDate) {
+    private synchronized boolean handleVoteRequestLocked(int candidateTerm, String candidateId, boolean candidateUpToDate) {
         if (candidateTerm < currentTerm.get()) {
             return false;
         }
