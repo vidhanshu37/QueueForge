@@ -132,6 +132,7 @@ public class BrokerServer {
 //    private final Map<String, LinkedHashMap<String, Long>> consumerGroups = new ConcurrentHashMap<>();
 
     private final Map<String, Map<String, Long>> followerOffsets = new ConcurrentHashMap<>();
+    private final Map<String, Long> hwFloor = new ConcurrentHashMap<>();
 
 
 //    public enum Role { LEADER, FOLLOWER }
@@ -434,32 +435,50 @@ public class BrokerServer {
     }
 
 
+    // C1: HW = min(leader end, har ISR member ka acked offset + 1). Is term mein peeche nahi jaata (hwFloor).
+    // Rejoin ke baad kisi ISR member ka acked kam ho sakta hai, tab bhi jo consumer ko dikh chuka wo wapas nahi jaata.
+    private long highWatermark(String key, long leaderEnd) {
+        Map<String, Long> acked = followerOffsets.getOrDefault(key, Collections.emptyMap());
+        List<Long> ackedOfIsr = new ArrayList<>();
+        for (String peer : isrFor(key)) ackedOfIsr.add(acked.getOrDefault(peer, -1L));
+        long computed = HighWatermark.compute(leaderEnd, ackedOfIsr);
+        return Math.min(leaderEnd, hwFloor.merge(key, computed, Math::max));
+    }
+
     private ListOffsetsResponse handleListOffsets(ListOffsetsRequest req) {
+        if (raftState.leaderTerm() < 0) {
+            return new ListOffsetsResponse(ListOffsetsResponse.ERR_NOT_LEADER, 0, -1, -1, raftState.getCurrentLeaderId());
+        }
         List<Partition> partitions = getOrCreatePartitions(req.topic);
         if (req.partition < 0 || req.partition >= partitions.size()) {
             return new ListOffsetsResponse(ListOffsetsResponse.ERR_UNKNOWN_PARTITION, partitions.size(), -1, -1);
         }
         Partition p = partitions.get(req.partition);
+        long leaderEnd = p.size();
         return new ListOffsetsResponse(ListOffsetsResponse.ERR_NONE, partitions.size(),
-                p.earliestOffset(), p.size());
+                p.earliestOffset(), highWatermark(req.topic + "-" + req.partition, leaderEnd));
     }
 
     private FetchResponse handleFetch(FetchRequest req) throws IOException {
+        if (raftState.leaderTerm() < 0) {
+            return FetchResponse.notLeader(raftState.getCurrentLeaderId());   // C1: fetch sirf leader serve karta hai
+        }
         List<Partition> partitions = getOrCreatePartitions(req.topic);
         if (req.partition < 0 || req.partition >= partitions.size()) {
             return FetchResponse.error(FetchResponse.ERR_UNKNOWN_PARTITION, -1, -1);
         }
         Partition partition = partitions.get(req.partition);
         long earliest = partition.earliestOffset();
-        long latest = partition.size();
+        long leaderEnd = partition.size();
+        long hw = highWatermark(req.topic + "-" + req.partition, leaderEnd);
 
-        if (req.offset < earliest || req.offset > latest) {
+        if (req.offset < earliest || req.offset > leaderEnd) {
             System.out.println("[FETCH] OUT_OF_RANGE " + req.topic + "-" + req.partition
-                    + " requested=" + req.offset + " earliest=" + earliest + " latest=" + latest);
-            return FetchResponse.error(FetchResponse.ERR_OFFSET_OUT_OF_RANGE, earliest, latest);
+                    + " requested=" + req.offset + " earliest=" + earliest + " end=" + leaderEnd + " hw=" + hw);
+            return FetchResponse.error(FetchResponse.ERR_OFFSET_OUT_OF_RANGE, earliest, hw);
         }
-        if (req.offset == latest) {
-            return FetchResponse.caughtUp(earliest, latest);
+        if (req.offset >= hw) {
+            return FetchResponse.caughtUp(earliest, hw);
         }
 
         byte[] value = partition.read(req.offset);
@@ -467,9 +486,9 @@ public class BrokerServer {
             long newEarliest = partition.earliestOffset();
             System.out.println("[FETCH] OUT_OF_RANGE (raced with retention) " + req.topic + "-" + req.partition
                     + " requested=" + req.offset + " earliest=" + newEarliest);
-            return FetchResponse.error(FetchResponse.ERR_OFFSET_OUT_OF_RANGE, newEarliest, partition.size());
+            return FetchResponse.error(FetchResponse.ERR_OFFSET_OUT_OF_RANGE, newEarliest, hw);
         }
-        return FetchResponse.record(value, req.offset + 1, earliest, latest);
+        return FetchResponse.record(value, req.offset + 1, earliest, hw);
     }
 
     private ProduceResponse handleProduce(ProduceRequest req) throws IOException {
@@ -492,12 +511,13 @@ public class BrokerServer {
         if (ackAll && 1 + isrFor(key).size() < MIN_INSYNC_REPLICAS) {
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_ENOUGH_REPLICAS, null);
         }
+        highWatermark(key, partitions.get(targetPartition).size());
 
         long offset;
         try {
             offset = partitions.get(targetPartition).append(value, term);
         } catch (IllegalStateException e) {
-            // epoch peeche gaya = beech mein leadership badal gayi
+
             String hint = raftState.getCurrentLeaderId();
             System.out.println("[PRODUCE] leadership changed during append (" + e.getMessage() + ") -> NOT_LEADER, hint=" + hint);
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
@@ -669,7 +689,13 @@ public class BrokerServer {
         for (Map.Entry<String, List<Partition>> e : topicPartitions.entrySet()) {
             for (int p = 0; p < e.getValue().size(); p++) {
                 String key = e.getKey() + "-" + p;
-                if (isrFor(key).contains(peer)) continue;
+
+                long leaderLast = e.getValue().get(p).size() - 1;
+                if (leaderLast < 0) continue;
+                boolean inIsr = isrFor(key).contains(peer);
+                long acked = followerOffsets.getOrDefault(key, Collections.emptyMap()).getOrDefault(peer, -1L);
+                if (inIsr && acked >= leaderLast) continue;
+
                 if (!probesQueued.add(peer + "|" + key)) continue;
                 queueFor(peer).offer(new ReplicationTask(e.getKey(), p, -1, null, -1));
             }
@@ -679,6 +705,7 @@ public class BrokerServer {
     private void resetLeaderState() {
         isr.clear();
         followerOffsets.clear();
+        hwFloor.clear();
         downPeers.clear();
         probesQueued.clear();
         synchronized (this) {
@@ -1061,6 +1088,8 @@ public class BrokerServer {
                     probeLaggingPeer(peer);
                 } catch (IOException e) {
                     System.out.println("Could not send heartbeat to " + peer + ": " + e.getMessage());
+                    if (downPeers.add(peer)) System.out.println("[ISR] heartbeat to " + peer + " failed -> removing from ISR");
+                    shrinkPeerEverywhere(peer);
                 }
             }
         }, 0, 1000, TimeUnit.MILLISECONDS);
