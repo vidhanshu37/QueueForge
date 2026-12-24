@@ -330,9 +330,17 @@ public class BrokerServer {
                 if (frame.type() == MessageType.PRODUCE) {
                     ProduceRequest req = ProduceRequest.decode(frame.payload());
                     ProduceResponse resp = handleProduce(req);
-                    Frame response = new Frame(MessageType.PRODUCE_RESPONSE, resp.encode());
-                    response.writeToNoFlush(out);
-                    if (in.available() == 0) out.flush();
+                    if (req.ack == 0) {
+                        if (!resp.success) {
+                            System.out.println("[PRODUCE] ack=0 request failed (errorCode=" + resp.errorCode
+                                    + "), closing connection so producer rediscovers the leader");
+                            return;
+                        }
+                    } else {
+                        Frame response = new Frame(MessageType.PRODUCE_RESPONSE, resp.encode());
+                        response.writeToNoFlush(out);
+                        if (in.available() == 0) out.flush();
+                    }
                 } else if (frame.type() == MessageType.JOIN_GROUP) {
                     JoinGroupRequest req = JoinGroupRequest.decode(frame.payload());
                     JoinGroupResponse resp = handleJoinGroup(req);
@@ -492,8 +500,7 @@ public class BrokerServer {
     }
 
     private ProduceResponse handleProduce(ProduceRequest req) throws IOException {
-        int term = raftState.leaderTerm();   // role + term ek saath (atomic); -1 = leader nahi
-        if (term < 0) {
+        if (raftState.leaderTerm() < 0) {
             String hint = raftState.getCurrentLeaderId();
             System.out.println("NOT_LEADER - redirecting producer to: " + hint);
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
@@ -501,10 +508,10 @@ public class BrokerServer {
 
         int targetPartition = selectPartition(req.topic, req.partition, req.key);
         boolean ackAll = req.ack != 0 && req.ack != 1;
-        return appendReplicated(req.topic, targetPartition, req.value, ackAll, term);
+        return appendReplicated(req.topic, targetPartition, req.value, ackAll);
     }
 
-    private ProduceResponse appendReplicated(String topic, int targetPartition, byte[] value, boolean ackAll, int term) throws IOException {
+    private ProduceResponse appendReplicated(String topic, int targetPartition, byte[] value, boolean ackAll) throws IOException {
         List<Partition> partitions = getOrCreatePartitions(topic);
         String key = topic + "-" + targetPartition;
 
@@ -513,14 +520,21 @@ public class BrokerServer {
         }
         highWatermark(key, partitions.get(targetPartition).size());
 
+        int term = raftState.acquireLeaderTerm();
+        if (term < 0) {
+            String hint = raftState.getCurrentLeaderId();
+            System.out.println("NOT_LEADER (at append) - redirecting producer to: " + hint);
+            return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
+        }
         long offset;
         try {
             offset = partitions.get(targetPartition).append(value, term);
         } catch (IllegalStateException e) {
-
             String hint = raftState.getCurrentLeaderId();
             System.out.println("[PRODUCE] leadership changed during append (" + e.getMessage() + ") -> NOT_LEADER, hint=" + hint);
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
+        } finally {
+            raftState.releaseLeader();
         }
         replicateAsync(topic, targetPartition, offset, value, term);
 
@@ -553,8 +567,8 @@ public class BrokerServer {
     }
 
     private OffsetCommitResponse handleOffsetCommit(OffsetCommitRequest req) throws IOException {
-        int term = raftState.leaderTerm();   // role + term ek saath
-        if (term < 0) {
+        int term = raftState.leaderTerm();
+        if (raftState.leaderTerm() < 0) {
             return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_LEADER, raftState.getCurrentLeaderId());
         }
 
@@ -570,7 +584,7 @@ public class BrokerServer {
 
         int target = Partitioner.partitionFor(req.groupId.getBytes("UTF-8"), numPartitionPerTopic);
 
-        ProduceResponse r = appendReplicated(OFFSETS_TOPIC, target, req.encode(), true, term);
+        ProduceResponse r = appendReplicated(OFFSETS_TOPIC, target, req.encode(), true);
         if (!r.success && r.errorCode == ProduceResponse.ERR_NOT_LEADER) {
             return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_LEADER, raftState.getCurrentLeaderId());
         }

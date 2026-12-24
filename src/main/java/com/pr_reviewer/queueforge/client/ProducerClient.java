@@ -20,6 +20,7 @@ public class ProducerClient {
     private static final int PRODUCE_TIMEOUT_MS = 5000;
     private static final int ACK_ALL_TIMEOUT_MS = 10000;
     private int currentTimeoutMs = -1;
+    public static final int DEFAULT_ACK = -1;
 
     private final String host;
     private final int port;
@@ -41,7 +42,16 @@ public class ProducerClient {
         System.out.println("Connected to broker at " + host + ":" + port);
     }
 
+    public ProduceResponse send(String topic, int partition, byte[] key, byte[] value) throws IOException {
+        return send(topic, partition, key, value, DEFAULT_ACK);
+    }
+
     public ProduceResponse send(String topic, int partition, byte[] key, byte[] value, int ack) throws IOException {
+        if (ack == 0) {
+            sendOnly(topic, partition, key, value, 0);
+            flush();
+            return new ProduceResponse(true, -1, null);
+        }
         setReadTimeout(ack == -1 ? ACK_ALL_TIMEOUT_MS : PRODUCE_TIMEOUT_MS);
         ProduceRequest req = new ProduceRequest(topic, partition, key, value, ack);
         Frame frame = new Frame(MessageType.PRODUCE, req.encode());
@@ -126,7 +136,7 @@ public class ProducerClient {
             while (!sent && attempts < maxAttempts) {
                 attempts++;
                 try {
-                    ProduceResponse resp = producer.send(topic, -1, keyBytes, valueBytes, 1);
+                    ProduceResponse resp = producer.send(topic, -1, keyBytes, valueBytes, DEFAULT_ACK);
 
                     if (resp.success) {
                         System.out.println("Sent: " + value + " (offset=" + resp.offset + ")");
