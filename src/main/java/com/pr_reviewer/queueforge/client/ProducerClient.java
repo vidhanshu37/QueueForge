@@ -21,6 +21,8 @@ public class ProducerClient {
     private static final int ACK_ALL_TIMEOUT_MS = 10000;
     private int currentTimeoutMs = -1;
     public static final int DEFAULT_ACK = -1;
+    public static final long PRODUCER_ID = java.util.concurrent.ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
+    private static final java.util.concurrent.atomic.AtomicLong SEQUENCE = new java.util.concurrent.atomic.AtomicLong();
 
     private final String host;
     private final int port;
@@ -31,6 +33,10 @@ public class ProducerClient {
     public ProducerClient(String host, int port) {
         this.host = host;
         this.port = port;
+    }
+
+    public static long nextSequence() {
+        return SEQUENCE.getAndIncrement();
     }
 
     public void connect() throws IOException {
@@ -60,6 +66,14 @@ public class ProducerClient {
 
         Frame responseFrame = Frame.readFrom(in);
         return ProduceResponse.decode(responseFrame.payload());
+    }
+
+    public ProduceResponse sendIdempotent(String topic, int partition, byte[] key, byte[] value, int ack,
+                                          long producerId, long sequence) throws IOException {
+        setReadTimeout(ack == -1 ? ACK_ALL_TIMEOUT_MS : PRODUCE_TIMEOUT_MS);
+        ProduceRequest req = new ProduceRequest(topic, partition, key, value, ack, producerId, sequence);
+        new Frame(MessageType.PRODUCE, req.encode()).writeTo(out);
+        return ProduceResponse.decode(Frame.readFrom(in).payload());
     }
 
     public void sendOnly(String topic, int partition, byte[] key, byte[] value, int ack) throws IOException {
@@ -129,6 +143,8 @@ public class ProducerClient {
             byte[] keyBytes = (key != null) ? key.getBytes("UTF-8") : null;
             byte[] valueBytes = value.getBytes("UTF-8");
 
+            long seq = nextSequence();
+
             boolean sent = false;
             int attempts = 0;
             int maxAttempts = bootstrapServers.size() + 2;
@@ -136,7 +152,7 @@ public class ProducerClient {
             while (!sent && attempts < maxAttempts) {
                 attempts++;
                 try {
-                    ProduceResponse resp = producer.send(topic, -1, keyBytes, valueBytes, DEFAULT_ACK);
+                    ProduceResponse resp = producer.sendIdempotent(topic, -1, keyBytes, valueBytes, DEFAULT_ACK, PRODUCER_ID, seq);
 
                     if (resp.success) {
                         System.out.println("Sent: " + value + " (offset=" + resp.offset + ")");

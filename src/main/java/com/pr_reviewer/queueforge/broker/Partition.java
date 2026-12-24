@@ -26,11 +26,13 @@ public class Partition {
     private int messagesInActiveSegment;
     private long nextOffset = 0;
     private final EpochCheckpoint epochs;
+    private final ProducerState producers;
 
     public Partition(String partitionDir) throws IOException {
         this.partitionDir = partitionDir;
         Files.createDirectories(Paths.get(partitionDir));
         this.epochs = new EpochCheckpoint(Paths.get(partitionDir, "epoch-checkpoint"));
+        this.producers = new ProducerState(Paths.get(partitionDir, "producer-state"));
 
         if (loadMetadata()) {
             activeSegmentStartOffset = segmentMessageCounts.lastKey();
@@ -46,6 +48,7 @@ public class Partition {
             saveMetadata();
         }
         epochs.sanitizeAfterRecovery(nextOffset);
+        producers.load(nextOffset, segmentMessageCounts.firstKey());
     }
 
     private void recoverActiveSegment() throws IOException {
@@ -295,6 +298,7 @@ public class Partition {
 
             System.out.println("Deleted old segment starting at offset " + oldestStart);
         }
+        producers.dropBefore(segmentMessageCounts.firstKey());
         saveMetadata();
     }
 
@@ -372,6 +376,7 @@ public class Partition {
         messagesInActiveSegment = (int) (newEnd - keepStart);
         nextOffset = newEnd;
         epochs.truncateFrom(newEnd);
+        producers.truncateFrom(newEnd);
         System.out.println("[PARTITION] truncated " + partitionDir + " to " + newEnd + " (removed " + removed + " records)");
         return removed;
     }
@@ -410,6 +415,44 @@ public class Partition {
         }
         epochs.assign(epoch, offset);
         appendAt(offset, value);
+    }
+
+    // leader: idempotent append. Returns {offset, 1 = duplicate (dobara nahi likha) / 0 = naya record}.
+    // Sidecar entry PEHLE, record BAAD me: beech me crash ho to startup par ghost entry hat jaati hai.
+    public synchronized long[] append(byte[] value, int epoch, long pid, long seq) throws IOException {
+        long dup = producers.findDuplicate(pid, seq);
+        if (dup >= 0) return new long[]{dup, 1};
+        long offset = nextOffset;
+        producers.record(offset, pid, seq);
+        try {
+            append(value, epoch);
+        } catch (IOException | RuntimeException e) {
+            producers.truncateFrom(offset);      // record nahi likha gaya, to entry bhi nahi rehni chahiye
+            throw e;
+        }
+        return new long[]{offset, 0};
+    }
+
+    // follower: leader ke bheje pid/seq ke saath record, taaki ye node leader bane to dedupe kar sake.
+    public synchronized void appendAt(long offset, byte[] value, int epoch, long pid, long seq) throws IOException {
+        if (offset != nextOffset) {
+            throw new IllegalStateException(
+                    "Offset mismatch! Expected " + nextOffset + " but got " + offset +
+                            " - follower aur leader ka state out of sync ho gaya"
+            );
+        }
+        producers.record(offset, pid, seq);
+        try {
+            appendAt(offset, value, epoch);
+        } catch (IOException | RuntimeException e) {
+            producers.truncateFrom(offset);
+            throw e;
+        }
+    }
+
+    // offset par kis idempotent producer ka record hai: {pid, seq} ya null (replication/catch-up ke liye)
+    public synchronized long[] producerOf(long offset) {
+        return producers.producerOf(offset);
     }
 
     public synchronized int epochForOffset(long offset) {
@@ -483,5 +526,6 @@ public class Partition {
 
         logChannels.clear();
         indexChannels.clear();
+        producers.close();
     }
 }
