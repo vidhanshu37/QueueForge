@@ -86,12 +86,21 @@ public class BrokerServer {
         byte[] value;
         int epoch;
 
+        long producerId;   // 0 = idempotent producer ka record nahi
+        long sequence;
+
         ReplicationTask(String topic, int partition, long offset, byte[] value, int epoch) {
+            this(topic, partition, offset, value, epoch, 0L, 0L);
+        }
+
+        ReplicationTask(String topic, int partition, long offset, byte[] value, int epoch, long producerId, long sequence) {
             this.topic = topic;
             this.partition = partition;
             this.offset = offset;
             this.value = value;
             this.epoch = epoch;
+            this.producerId = producerId;
+            this.sequence = sequence;
         }
     }
 
@@ -385,7 +394,7 @@ public class BrokerServer {
                                     + " < my latest epoch " + p.latestEpoch() + " - divergent log, refusing (needs reconcile)");
                         } else {
                             try {
-                                p.appendAt(repReq.offset, repReq.value, repReq.epoch);
+                                p.appendAt(repReq.offset, repReq.value, repReq.epoch, repReq.producerId, repReq.sequence);
                                 ok = true;
                             } catch (IllegalStateException ex) {
                                 ok = false;
@@ -506,12 +515,18 @@ public class BrokerServer {
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
         }
 
-        int targetPartition = selectPartition(req.topic, req.partition, req.key);
+        int targetPartition;
+        if (req.producerId != 0 && req.partition < 0 && req.key == null) {
+            int n = getOrCreatePartitions(req.topic).size();
+            targetPartition = Math.floorMod(Long.hashCode(req.producerId ^ (req.sequence * 0x9E3779B97F4A7C15L)), n);
+        } else {
+            targetPartition = selectPartition(req.topic, req.partition, req.key);
+        }
         boolean ackAll = req.ack != 0 && req.ack != 1;
-        return appendReplicated(req.topic, targetPartition, req.value, ackAll);
+        return appendReplicated(req.topic, targetPartition, req.value, ackAll, req.producerId, req.sequence);
     }
 
-    private ProduceResponse appendReplicated(String topic, int targetPartition, byte[] value, boolean ackAll) throws IOException {
+    private ProduceResponse appendReplicated(String topic, int targetPartition, byte[] value, boolean ackAll, long producerId, long sequence) throws IOException {
         List<Partition> partitions = getOrCreatePartitions(topic);
         String key = topic + "-" + targetPartition;
 
@@ -527,8 +542,15 @@ public class BrokerServer {
             return new ProduceResponse(false, -1, ProduceResponse.ERR_NOT_LEADER, hint);
         }
         long offset;
+        boolean duplicate = false;
         try {
-            offset = partitions.get(targetPartition).append(value, term);
+            if (producerId != 0) {
+                long[] r = partitions.get(targetPartition).append(value, term, producerId, sequence);
+                offset = r[0];
+                duplicate = r[1] == 1;
+            } else {
+                offset = partitions.get(targetPartition).append(value, term);
+            }
         } catch (IllegalStateException e) {
             String hint = raftState.getCurrentLeaderId();
             System.out.println("[PRODUCE] leadership changed during append (" + e.getMessage() + ") -> NOT_LEADER, hint=" + hint);
@@ -536,7 +558,12 @@ public class BrokerServer {
         } finally {
             raftState.releaseLeader();
         }
-        replicateAsync(topic, targetPartition, offset, value, term);
+        if (duplicate) {
+            System.out.println("[PRODUCE] duplicate (pid=" + producerId + ", seq=" + sequence + ") on " + key
+                    + " -> original offset " + offset + ", not appended again");
+        } else {
+            replicateAsync(topic, targetPartition, offset, value, term, producerId, sequence);
+        }
 
         if (ackAll) {
             try {
@@ -584,7 +611,7 @@ public class BrokerServer {
 
         int target = Partitioner.partitionFor(req.groupId.getBytes("UTF-8"), numPartitionPerTopic);
 
-        ProduceResponse r = appendReplicated(OFFSETS_TOPIC, target, req.encode(), true);
+        ProduceResponse r = appendReplicated(OFFSETS_TOPIC, target, req.encode(), true, 0L, 0L);
         if (!r.success && r.errorCode == ProduceResponse.ERR_NOT_LEADER) {
             return new OffsetCommitResponse(OffsetCommitResponse.ERR_NOT_LEADER, raftState.getCurrentLeaderId());
         }
@@ -636,9 +663,9 @@ public class BrokerServer {
                 + " committed offsets from " + records + " log records");
     }
 
-    private void replicateAsync(String topic, int partition, long offset, byte[] value, int epoch) {
+    private void replicateAsync(String topic, int partition, long offset, byte[] value, int epoch, long producerId, long sequence) {
         for (String peer : allPeers) {
-            queueFor(peer).offer(new ReplicationTask(topic, partition, offset, value, epoch));
+            queueFor(peer).offer(new ReplicationTask(topic, partition, offset, value, epoch, producerId, sequence));
         }
     }
 
@@ -1000,8 +1027,9 @@ public class BrokerServer {
         }
     }
 
-    private ReplicateAck sendReplicate(String address, String topic, int partition, long offset, byte[] value, int epoch) throws IOException {
-        ReplicateRequest req = new ReplicateRequest(topic, partition, offset, value, epoch);
+    private ReplicateAck sendReplicate(String address, String topic, int partition, long offset, byte[] value, int epoch,
+                                       long producerId, long sequence) throws IOException {
+        ReplicateRequest req = new ReplicateRequest(topic, partition, offset, value, epoch, producerId, sequence);
         Frame resp = roundTrip(dataConns, address, new Frame(MessageType.REPLICATE, req.encode()));
         ByteBuffer buf = ByteBuffer.wrap(resp.payload());
         boolean ok = buf.get() == 1;
@@ -1036,9 +1064,12 @@ public class BrokerServer {
                     if (last < 0) continue;
                     List<byte[]> rec = leaderLog.readBatch(last, 1);
                     if (rec.isEmpty()) continue;
-                    replicateOne(address, task.topic, task.partition, last, rec.get(0), leaderLog.epochForOffset(last));
+                    long[] pr = leaderLog.producerOf(last);
+                    replicateOne(address, task.topic, task.partition, last, rec.get(0), leaderLog.epochForOffset(last),
+                            pr == null ? 0L : pr[0], pr == null ? 0L : pr[1]);
                 } else {
-                    replicateOne(address, task.topic, task.partition, task.offset, task.value, task.epoch);
+                    replicateOne(address, task.topic, task.partition, task.offset, task.value, task.epoch,
+                            task.producerId, task.sequence);
                 }
             } catch (InterruptedException e) {
                 break;
@@ -1051,8 +1082,9 @@ public class BrokerServer {
         }
     }
 
-    private void replicateOne(String address, String topic, int partition, long offset, byte[] value, int epoch) throws IOException {
-        ReplicateAck ack = sendReplicate(address, topic, partition, offset, value, epoch);
+    private void replicateOne(String address, String topic, int partition, long offset, byte[] value, int epoch,
+                              long producerId, long sequence) throws IOException {
+        ReplicateAck ack = sendReplicate(address, topic, partition, offset, value, epoch, producerId, sequence);
         if (ack.ok) {
             markAcked(topic, partition, address, offset);
         } else {
@@ -1073,7 +1105,9 @@ public class BrokerServer {
                 return;
             }
             for (byte[] value : batch) {
-                ReplicateAck ack = sendReplicate(address, topic, partition, cursor, value, leaderLog.epochForOffset(cursor));
+                long[] pr = leaderLog.producerOf(cursor);   // catch-up me bhi pid/seq jaaye
+                ReplicateAck ack = sendReplicate(address, topic, partition, cursor, value, leaderLog.epochForOffset(cursor),
+                        pr == null ? 0L : pr[0], pr == null ? 0L : pr[1]);
                 if (!ack.ok) {
                     if (ack.nextOffset == cursor) return;
                     cursor = ack.nextOffset;

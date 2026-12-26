@@ -8,13 +8,21 @@ public class ReplicateRequest {
     public final long offset;
     public final byte[] value;
     public final int epoch;
+    public final long producerId;   // 0 = record idempotent producer ka nahi
+    public final long sequence;
 
     public ReplicateRequest(String topic, int partition, long offset, byte[] value, int epoch) {
+        this(topic, partition, offset, value, epoch, 0L, 0L);
+    }
+
+    public ReplicateRequest(String topic, int partition, long offset, byte[] value, int epoch, long producerId, long sequence) {
         this.topic = topic;
         this.partition = partition;
         this.offset = offset;
         this.value = value;
         this.epoch = epoch;
+        this.producerId = producerId;
+        this.sequence = sequence;
     }
 
     public byte[] encode() throws IOException {
@@ -29,6 +37,8 @@ public class ReplicateRequest {
         out.writeInt(epoch);
         out.writeInt(value.length);
         out.write(value);
+        out.writeLong(producerId);
+        out.writeLong(sequence);
 
         return baos.toByteArray();
     }
@@ -47,7 +57,11 @@ public class ReplicateRequest {
         int valueLen = in.readInt();
         byte[] value = new byte[valueLen];
         in.readFully(value);
-
-        return new ReplicateRequest(topic, partition, offset, value, epoch);
+        long producerId = 0L, sequence = 0L;
+        if (in.available() >= 16) {
+            producerId = in.readLong();
+            sequence = in.readLong();
+        }
+        return new ReplicateRequest(topic, partition, offset, value, epoch, producerId, sequence);
     }
 }

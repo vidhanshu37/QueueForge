@@ -8,13 +8,21 @@ public class ProduceRequest {
     public final byte[] key;
     public final byte[] value;
     public final int ack; // 0, 1, ya -1 (all)
+    public final long producerId;   // 0 = idempotent nahi
+    public final long sequence;
 
     public ProduceRequest(String topic, int partition, byte[] key, byte[] value, int ack) {
+        this(topic, partition, key, value, ack, 0L, 0L);
+    }
+
+    public ProduceRequest(String topic, int partition, byte[] key, byte[] value, int ack, long producerId, long sequence) {
         this.topic = topic;
         this.partition = partition;
         this.key = key;
         this.value = value;
         this.ack = ack;
+        this.producerId = producerId;
+        this.sequence = sequence;
     }
 
     public byte[] encode() throws IOException {
@@ -36,6 +44,8 @@ public class ProduceRequest {
         out.writeInt(value.length);
         out.write(value);
         out.writeInt(ack);
+        out.writeLong(producerId);
+        out.writeLong(sequence);
 
         return baos.toByteArray();
     }
@@ -61,7 +71,11 @@ public class ProduceRequest {
         byte[] value = new byte[valueLen];
         in.readFully(value);
         int ack = in.readInt();
-
-        return new ProduceRequest(topic, partition, key, value, ack);
+        long producerId = 0L, sequence = 0L;
+        if (in.available() >= 16) {
+            producerId = in.readLong();
+            sequence = in.readLong();
+        }
+        return new ProduceRequest(topic, partition, key, value, ack, producerId, sequence);
     }
 }
